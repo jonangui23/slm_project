@@ -8,6 +8,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <arm_neon.h>
+#define GS 64 /*group size must divide evenly */
 #if defined _WIN32
     #include "win.h"
 #else
@@ -74,6 +75,12 @@ typedef struct {
     float* data; // memory mapped data pointer
     ssize_t file_size; // size of the checkpoint file in bytes
 } Transformer;
+
+typedef struct {
+    int8_t *q;
+    float *s;
+} QuantizedTensor;
+
 
 void malloc_run_state(RunState* s, Config* p) {
     // we calloc instead of malloc to keep valgrind happy
@@ -216,6 +223,56 @@ void softmax(float* x, int size) {
 }
 
 void matmul_NEON_f32(float* xout, float* x, float* w, int n, int d) {
+    int i;
+    #pragma omp parallel for private(i)
+    for (i = 0; i < d; i++) {
+        int j = 0;
+        float32x4_t sum = vdupq_n_f32(0.0f);
+        for (j = 0; j <= n-4; j+=4) {
+            float32x4_t vW = vld1q_f32(w + (i*n) + j); // Load 4 floats from W
+            float32x4_t vx = vld1q_f32(x + j); // Load 4 floats from x
+        
+            sum = vfmaq_f32(sum, vW, vx);
+        }
+
+        float32_t val = vaddvq_f32(sum);
+
+        for (; j<n; j++) {
+            val += w[i * n + j] * x[j];
+        }
+        xout[i] = val;
+    }
+}
+
+void quantize_tensor(QuantizedTensor *qx, const float *x, int n) {
+    int num_groups = n / GS;
+    for(int g = 0; g < num_groups; g++) {
+        int group_start = g * GS;
+        //find the largest magnitude in the group
+        float max_abs = 0.0f;
+        for (int i = 0; i < GS; i++) {
+            float magnitude = fabsf(x[group_start + i]);
+            if(magnitude > max_abs) max_abs = magnitude;
+        }
+        float scale = 1.0;
+        if(max_abs > 0.0) scale = max_abs/127.0;
+        qx->s[g] = scale;
+        //quantize each value in the group
+        for(int i = 0; i < GS; i++) {
+            float scaled = x[group_start + 1] / scale;
+            long rounded = lroundf(scaled);
+            if(rounded > 127) {
+                rounded = 127;
+            } else if (rounded < -127) {
+                rounded = -127;
+            }
+            qx->q[group_start + i] = (int8_t) rounded;
+        }
+    }
+}
+
+//this is the quantized version of mat_mul
+void matmul_NEON_q8(float* xout, float* x, float* w, int n, int d) {
     int i;
     #pragma omp parallel for private(i)
     for (i = 0; i < d; i++) {
