@@ -47,6 +47,14 @@ typedef struct {
     float* rms_final_weight; // (dim,)
     // (optional) classifier weights for the logits, on the last layer
     float* wcls;
+    //quantized copies of the matmull weights
+    QuantizedTensor* wq_q;
+    QuantizedTensor* wk_q;
+    QuantizedTensor* wv_q;
+    QuantizedTensor* wo_q;
+    QuantizedTensor* w1_q;
+    QuantizedTensor* w2_q;
+    QuantizedTensor* w3_q;
 } TransformerWeights;
 
 typedef struct {
@@ -64,6 +72,8 @@ typedef struct {
     // kv cache
     float* key_cache;   // (layer, seq_len, dim)
     float* value_cache; // (layer, seq_len, dim)
+    QuantizedTensor xq;
+    QuantizedTensor hq;
 } RunState;
 
 typedef struct {
@@ -101,6 +111,19 @@ void malloc_run_state(RunState* s, Config* p) {
         fprintf(stderr, "malloc failed!\n");
         exit(EXIT_FAILURE);
     }
+    //quantized activation buffers
+    int dim_groups = p->dim /GS;
+    int hidden_groups = p->hidden_dim / GS;
+
+    s->xq.q = calloc(p->dim,sizeof(int8_t));
+    s->xq.s = calloc(dim_groups,sizeof(float));
+    s->hq.q = calloc(p->hidden_dim,sizeof(int8_t));
+    s->hq.s = calloc(dim_groups,sizeof(float));
+
+    if(!s->xq.q || !s->xq.s || !s->hq.q || !s->hq.s) {
+        fprintf(stderr, "malloc failed or quantied buffers\n");
+        exit(EXIT_FAILURE);
+    }
 }
 
 void free_run_state(RunState* s) {
@@ -114,6 +137,11 @@ void free_run_state(RunState* s) {
     free(s->logits);
     free(s->key_cache);
     free(s->value_cache);
+    //for quantization
+    free(s->xq.q);
+    free(s->xq.s);
+    free(s->hq.q);
+    free(s->hq.s);
 }
 
 void memory_map_weights(TransformerWeights *w, Config* p, float* ptr, int shared_weights) {
@@ -172,11 +200,40 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
 void build_transformer(Transformer *t, char* checkpoint_path) {
     // read in the Config and the Weights from the checkpoint
     read_checkpoint(checkpoint_path, &t->config, &t->weights, &t->fd, &t->data, &t->file_size);
+
+    Config* p = &t->config;
+    TransformerWeights* w = &t->weights;
+    //make sure GS is evenly divided by the input size
+    check_group_size(p);
+
+    int dim = p->dim;
+    int hidden_dim = p->hidden_dim;
+    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    int L = p->n_layers;
+
+    //quantize every matmul weight
+    w->wq_q = quantize_layers(w->wq, L, dim * dim);
+    w->wk_q = quantize_layers(w->wk, L, dim * kv_dim);
+    w->wv_q = quantize_layers(w->wv, L, dim * kv_dim);
+    w->wo_q = quantize_layers(w->wo, L, dim * dim);
+    w->w1_q = quantize_layers(w->w1_q, L, dim * hidden_dim);
+    w->w2_q = quantize_layers(w->w2_q, L, hidden_dim * dim);
+    w->w3_q = quantize_layers(w->w3_q, L, dim * hidden_dim);
     // allocate the RunState buffers
     malloc_run_state(&t->state, &t->config);
 }
 
 void free_transformer(Transformer* t) {
+    //free quantized weights
+    int L = t->config.n_layers;
+    free_quantized_layers(t->weights.wq_q, L);
+    free_quantized_layers(t->weights.wk_q, L);
+    free_quantized_layers(t->weights.wv_q, L);
+    free_quantized_layers(t->weights.wo_q, L);
+    free_quantized_layers(t->weights.w1_q, L);
+    free_quantized_layers(t->weights.w2_q, L);
+    free_quantized_layers(t->weights.w3_q, L);
+    
     // close the memory mapping
     if (t->data != MAP_FAILED) { munmap(t->data, t->file_size); }
     if (t->fd != -1) { close(t->fd); }
@@ -244,6 +301,27 @@ void matmul_NEON_f32(float* xout, float* x, float* w, int n, int d) {
     }
 }
 
+QuantizedTensor* quantize_layers(float* weights, int n_layers, int size_each) {
+    QuantizedTensor* result = malloc(n_layers * sizeof(QuantizedTensor));
+    if(!result) {
+        fprintf(stderr, "malloc failed for quantized layers!\n");
+        exit(EXIT_FAILURE);
+    }
+
+    int num_groups = size_each / GS;
+    for (int l = 0; l < n_layers; l++) {
+        result[l].q = malloc(size_each * sizeof(int8_t));
+        result[l].s = malloc(num_groups * sizeof(float));
+        if(!result[l].q || !result[l].s) {
+            fprintf(stderr, "malloc failed for quantized layer %d\n", l);
+            exit(EXIT_FAILURE);
+        }
+        float* layer_start = weights + (long)l * size_each;
+        quantize_tensor(&result[l],layer_start,size_each);
+    }
+    return result;
+}
+
 void quantize_tensor(QuantizedTensor *qx, const float *x, int n) {
     int num_groups = n / GS;
     for(int g = 0; g < num_groups; g++) {
@@ -269,6 +347,14 @@ void quantize_tensor(QuantizedTensor *qx, const float *x, int n) {
             qx->q[group_start + i] = (int8_t) rounded;
         }
     }
+}
+
+void free_quantized_layers(QuantizedTensor* layers, int n_layers) {
+    for(int l = 0; l < n_layers; l++) {
+        free(layers[l].q);
+        free(layers[l].s);
+    }
+    free(layers);
 }
 
 //this is the quantized version of mat_mul
@@ -321,9 +407,28 @@ void matmul(float* xout, float* x, float* w, int n, int d) {
     #endif
 }
 
+void check_group_size(Config* p) {
+    int dim = p->dim;
+    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    int hidden_dim = p->hidden_dim;
+
+    if(dim % GS != 0) {
+        fprintf(stderr, "dim=%d is not divisible by GS=%d\n", dim, GS);
+        exit(1);
+    }
+    if(kv_dim % GS != 0) {
+        fprintf(stderr, "kv_dim%d is not divisible by GS=%d\n", kv_dim, GS);
+        exit(1);
+    }
+    if(hidden_dim % GS != 0) {
+        fprintf("hidden_dim =%d is not divisble by GS=%d\n", hidden_dim, GS);
+        exit(1);
+    }
+}
+
 float* forward(Transformer* transformer, int token, int pos) {
 
-    // a few convenience variables
+// a few convenience variables
     Config* p = &transformer->config;
     TransformerWeights* w = &transformer->weights;
     RunState* s = &transformer->state;
@@ -348,7 +453,7 @@ float* forward(Transformer* transformer, int token, int pos) {
         int loff = l * p->seq_len * kv_dim; // kv cache layer offset for convenience
         s->k = s->key_cache + loff + pos * kv_dim;
         s->v = s->value_cache + loff + pos * kv_dim;
-        
+
         // qkv matmuls for this position
         matmul(s->q, s->xb, w->wq + l*dim*dim, dim, dim);
         matmul(s->k, s->xb, w->wk + l*dim*kv_dim, dim, kv_dim);
@@ -481,11 +586,12 @@ float* forward_q8(Transformer* transformer, int token, int pos) {
         int loff = l * p->seq_len * kv_dim; // kv cache layer offset for convenience
         s->k = s->key_cache + loff + pos * kv_dim;
         s->v = s->value_cache + loff + pos * kv_dim;
-        
-        // qkv matmuls for this position
-        matmul(s->q, s->xb, w->wq + l*dim*dim, dim, dim);
-        matmul(s->k, s->xb, w->wk + l*dim*kv_dim, dim, kv_dim);
-        matmul(s->v, s->xb, w->wv + l*dim*kv_dim, dim, kv_dim);
+
+        // quantized: q, k, v all read s->xb, so quantize it once and resuse it
+        quantize_tensor(&s->xq, s->xb, dim);
+        matmul_NEON_q8(s->q, s->xq, &w->wq_q[l], dim, dim);
+        matmul_NEON_q8(s->k, s->xq, &w->wk_q[l], dim, kv_dim);
+        matmul_NEON_q8(s->v, s->xq, &w->wv_q[l], dim, kv_dim);
 
         // RoPE relative positional encoding: complex-valued rotate q and k in each head
         for (int i = 0; i < dim; i+=2) {
@@ -544,8 +650,9 @@ float* forward_q8(Transformer* transformer, int token, int pos) {
             }
         }
 
-        // final matmul to get the output of the attention
-        matmul(s->xb2, s->xb, w->wo + l*dim*dim, dim, dim);
+        // attention just overwrote s->xb, so quantize it again
+        quantize_tensor(&s->xq, s->xb, dim);
+        matmul_NEON_q8(&s->xb2, &s->xq, &w->wo_q[l], dim, dim);
 
         // residual connection back into x
         for (int i = 0; i < dim; i++) {
@@ -557,9 +664,9 @@ float* forward_q8(Transformer* transformer, int token, int pos) {
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
         // first calculate self.w1(x) and self.w3(x)
-        matmul(s->hb, s->xb, w->w1 + l*dim*hidden_dim, dim, hidden_dim);
-        matmul(s->hb2, s->xb, w->w3 + l*dim*hidden_dim, dim, hidden_dim);
-
+        quantize_tensor(&s->xq, s->xb, dim);
+        matmul_NEON_q8(s->hb, &s->xq, &w->w1_q[l], dim, hidden_dim);
+        matmul_NEON_q8(s->hb2, &s->xq, &w->w3_q[l], dim, hidden_dim);
         // SwiGLU non-linearity
         for (int i = 0; i < hidden_dim; i++) {
             float val = s->hb[i];
@@ -571,7 +678,8 @@ float* forward_q8(Transformer* transformer, int token, int pos) {
         }
 
         // final matmul to get the output of the ffn
-        matmul(s->xb, s->hb, w->w2 + l*dim*hidden_dim, hidden_dim, dim);
+        quantize_tensor(&s->hq, s->hb, hidden_dim);
+        matmul_NEON_q8(s->xb, &s->hq, &w->w2_q[l], hidden_dim, dim);
 
         // residual connection
         for (int i = 0; i < dim; i++) {
@@ -583,7 +691,7 @@ float* forward_q8(Transformer* transformer, int token, int pos) {
     rmsnorm(x, x, w->rms_final_weight, dim);
 
     // classifier into logits
-    matmul(s->logits, x, w->wcls, p->dim, p->vocab_size);
+    matmul_NEON_f32(s->logits, x, w->wcls, p->dim, p->vocab_size);
     return s->logits;
 }
 
@@ -973,7 +1081,7 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     while (pos < steps) {
 
         // forward the transformer to get logits for the next token
-        float* logits = forward(transformer, token, pos);
+        float* logits = forward_q8(transformer, token, pos);
 
         // advance the state machine
         if (pos < num_prompt_tokens - 1) {
@@ -1093,7 +1201,7 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
         if (token == 2) { user_turn = 1; }
 
         // forward the transformer to get logits for the next token
-        float* logits = forward(transformer, token, pos);
+        float* logits = forward_q8(transformer, token, pos);
         next = sample(sampler, logits);
         pos++;
 
