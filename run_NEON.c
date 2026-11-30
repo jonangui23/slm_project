@@ -1,5 +1,5 @@
 /* Inference for Llama-2 Transformer model in pure C */
-
+#include <sys/resource.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -750,6 +750,22 @@ long time_in_ms() {
     return time.tv_sec * 1000 + time.tv_nsec / 1000000;
 }
 
+// utilities: memory
+void print_memory_usage() {
+    struct rusage usage;
+
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        // Linux reports ru_maxrss in kilobytes, mac in bytes
+        double memory_mb = usage.ru_maxrss / 1024.0;
+        #if defined(__APPLE__) && defined(__MACH__)
+        memory_mb /= 1024.0;
+        #endif
+        
+        fprintf(stderr, "Peak memory usage: %.2f MB\n",
+                memory_mb);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // generation loop
 
@@ -771,6 +787,14 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     int next;        // will store the next token in the sequence
     int token = prompt_tokens[0]; // kick off with the first token in the prompt
     int pos = 0;     // position in the sequence
+
+    double inference_start = time_in_ms();
+    double first_token_time = 0;
+    double previous_token_time = 0;
+
+    int generated_tokens = 0;
+    double total_generation_time = 0;
+
     while (pos < steps) {
 
         // forward the transformer to get logits for the next token
@@ -783,6 +807,17 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         } else {
             // otherwise sample the next token from the logits
             next = sample(sampler, logits);
+            double current_time = time_in_ms();
+
+            if (generated_tokens == 0) {
+                first_token_time = current_time;
+                fprintf(stderr, "\nTTFT: %.3f ms\n", (first_token_time - inference_start));
+            } else {
+                total_generation_time += current_time - previous_token_time;
+            }
+
+            previous_token_time = current_time;
+            generated_tokens++;
         }
         pos++;
 
@@ -805,6 +840,14 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         long end = time_in_ms();
         fprintf(stderr, "achieved tok/s: %f\n", (pos-1) / (double)(end-start)*1000);
     }
+
+    if (generated_tokens > 1) {
+        double tpot = total_generation_time / (generated_tokens - 1);
+
+        fprintf(stderr, "Generated tokens: %d\n", generated_tokens);
+        fprintf(stderr, "TPOT: %.3f ms/token\n", tpot);
+    }
+    print_memory_usage();
 
     free(prompt_tokens);
 }
