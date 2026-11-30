@@ -8,7 +8,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <arm_neon.h>
-#define GS 64 /*group size must divide evenly */
+#define GS 32 /*group size must divide evenly */
 #if defined _WIN32
     #include "win.h"
 #else
@@ -122,7 +122,7 @@ void malloc_run_state(RunState* s, Config* p) {
     s->xq.q = calloc(p->dim,sizeof(int8_t));
     s->xq.s = calloc(dim_groups,sizeof(float));
     s->hq.q = calloc(p->hidden_dim,sizeof(int8_t));
-    s->hq.s = calloc(dim_groups,sizeof(float));
+    s->hq.s = calloc(hidden_groups,sizeof(float));
 
     if(!s->xq.q || !s->xq.s || !s->hq.q || !s->hq.s) {
         fprintf(stderr, "malloc failed or quantied buffers\n");
@@ -220,9 +220,9 @@ void build_transformer(Transformer *t, char* checkpoint_path) {
     w->wk_q = quantize_layers(w->wk, L, dim * kv_dim);
     w->wv_q = quantize_layers(w->wv, L, dim * kv_dim);
     w->wo_q = quantize_layers(w->wo, L, dim * dim);
-    w->w1_q = quantize_layers(w->w1_q->s, L, dim * hidden_dim);
-    w->w2_q = quantize_layers(w->w2_q->s, L, hidden_dim * dim);
-    w->w3_q = quantize_layers(w->w3_q->s, L, dim * hidden_dim);
+    w->w1_q = quantize_layers(w->w1, L, dim * hidden_dim);
+    w->w2_q = quantize_layers(w->w2, L, hidden_dim * dim);
+    w->w3_q = quantize_layers(w->w3, L, dim * hidden_dim);
     // allocate the RunState buffers
     malloc_run_state(&t->state, &t->config);
 }
@@ -341,7 +341,7 @@ void quantize_tensor(QuantizedTensor *qx, const float *x, int n) {
         qx->s[g] = scale;
         //quantize each value in the group
         for(int i = 0; i < GS; i++) {
-            float scaled = x[group_start + 1] / scale;
+            float scaled = x[group_start + i] / scale;
             long rounded = lroundf(scaled);
             if(rounded > 127) {
                 rounded = 127;
