@@ -29,6 +29,11 @@ typedef struct {
 } Config;
 
 typedef struct {
+    int8_t *q;
+    float *s;
+} QuantizedTensor;
+
+typedef struct {
     // token embedding table
     float* token_embedding_table;    // (vocab_size, dim)
     // weights for rmsnorms
@@ -86,11 +91,10 @@ typedef struct {
     ssize_t file_size; // size of the checkpoint file in bytes
 } Transformer;
 
-typedef struct {
-    int8_t *q;
-    float *s;
-} QuantizedTensor;
-
+void check_group_size(Config* p);
+void free_quantized_layers(QuantizedTensor* layers, int n_layers);
+void quantize_tensor(QuantizedTensor *qx, const float *x, int n);
+QuantizedTensor* quantize_layers(float* weights, int n_layers, int size_each);
 
 void malloc_run_state(RunState* s, Config* p) {
     // we calloc instead of malloc to keep valgrind happy
@@ -216,9 +220,9 @@ void build_transformer(Transformer *t, char* checkpoint_path) {
     w->wk_q = quantize_layers(w->wk, L, dim * kv_dim);
     w->wv_q = quantize_layers(w->wv, L, dim * kv_dim);
     w->wo_q = quantize_layers(w->wo, L, dim * dim);
-    w->w1_q = quantize_layers(w->w1_q, L, dim * hidden_dim);
-    w->w2_q = quantize_layers(w->w2_q, L, hidden_dim * dim);
-    w->w3_q = quantize_layers(w->w3_q, L, dim * hidden_dim);
+    w->w1_q = quantize_layers(w->w1_q->s, L, dim * hidden_dim);
+    w->w2_q = quantize_layers(w->w2_q->s, L, hidden_dim * dim);
+    w->w3_q = quantize_layers(w->w3_q->s, L, dim * hidden_dim);
     // allocate the RunState buffers
     malloc_run_state(&t->state, &t->config);
 }
@@ -421,7 +425,7 @@ void check_group_size(Config* p) {
         exit(1);
     }
     if(hidden_dim % GS != 0) {
-        fprintf("hidden_dim =%d is not divisble by GS=%d\n", hidden_dim, GS);
+        fprintf(stderr, "hidden_dim =%d is not divisble by GS=%d\n", hidden_dim, GS);
         exit(1);
     }
 }
@@ -589,9 +593,9 @@ float* forward_q8(Transformer* transformer, int token, int pos) {
 
         // quantized: q, k, v all read s->xb, so quantize it once and resuse it
         quantize_tensor(&s->xq, s->xb, dim);
-        matmul_NEON_q8(s->q, s->xq, &w->wq_q[l], dim, dim);
-        matmul_NEON_q8(s->k, s->xq, &w->wk_q[l], dim, kv_dim);
-        matmul_NEON_q8(s->v, s->xq, &w->wv_q[l], dim, kv_dim);
+        matmul_NEON_q8(s->q, &(s->xq), &w->wq_q[l], dim, dim);
+        matmul_NEON_q8(s->k, &(s->xq), &w->wk_q[l], dim, kv_dim);
+        matmul_NEON_q8(s->v, &(s->xq), &w->wv_q[l], dim, kv_dim);
 
         // RoPE relative positional encoding: complex-valued rotate q and k in each head
         for (int i = 0; i < dim; i+=2) {
@@ -652,7 +656,7 @@ float* forward_q8(Transformer* transformer, int token, int pos) {
 
         // attention just overwrote s->xb, so quantize it again
         quantize_tensor(&s->xq, s->xb, dim);
-        matmul_NEON_q8(&s->xb2, &s->xq, &w->wo_q[l], dim, dim);
+        matmul_NEON_q8(s->xb2, &s->xq, &w->wo_q[l], dim, dim);
 
         // residual connection back into x
         for (int i = 0; i < dim; i++) {
