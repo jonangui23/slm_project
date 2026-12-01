@@ -13,3 +13,16 @@ Git Hash (for code),version,Parameters,throughput,ttft(min-max seen values),tpot
 5377985,base,Stories42M.bin,16.600421,382.000ms-436.000ms,60.192ms/tok,168.77MB
 5377985,baseO3,Stories42M.bin,24.816498,52.000ms-381.000ms,40.070ms/tok,168.77MB
 5377985,neon,Stories42M.bin,87.835052,25.000ms-350.000ms,11.596ms/tok,168.77MB
+350f4ef,neonO3,Stories15M.bin,294.274301,100ms,3.398ms/tok,63.84MB
+350f4ef,neonO3,Stories42M.bin,88.235294,25ms,11.333ms/tok,168.77MB
+
+On Pi
+Hash, versoin, params, throughput, tpot, mem
+350f4ef,base,Stories15M,73.838958,13.543ms/tok,64.06MB
+350f4ef,baseO3,Stories15M,76.816128,13.018ms/tok,64.08MB
+350f4ef,neon,Stories15M,184.320267,5.425ms/tok,64.06MB
+350f4ef,neonO3,Stories15M,194.542254,5.136ms/tok,64.08MB
+350f4ef,base,Stories42M,26.826196,37.277ms/tok,168.61MB
+350f4ef,baseO3,Stories42M,27.644387,36.174ms/tok,168.62MB
+350f4ef,neon,Stories42M,68.444730,14.610ms/tok,168.59MB
+350f4ef,neonO3,Stories42M,71.404626,14.005ms/tok,168.62MB

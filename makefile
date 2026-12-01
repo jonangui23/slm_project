@@ -19,6 +19,9 @@ neon_base_O3:
 neon:
 	$(CC) -o run_NEON run_NEON.c $(OPT) $(INFO_SILICON) -D USE_NEON
 
+neon_O3:
+	$(CC) -o run_NEON run_NEON.c $(OPT3) $(INFO_SILICON) -D USE_NEON
+
 test_neon_base: neon_base
 	./run_NEON $(FILE) -t 0.0 -s 0 > neon_base.txt
 
@@ -26,6 +29,9 @@ test_neon_base_O3: neon_base_O3
 	./run_NEON $(FILE) -t 0.0 -s 0 > neon_base_O3.txt
 
 test_neon: neon
+	./run_NEON $(FILE) -t 0.0 -s 0 > neon.txt
+
+test_neon_O3: neon_O3
 	./run_NEON $(FILE) -t 0.0 -s 0 > neon.txt
 
 neon32:
