@@ -372,8 +372,8 @@ void matmul_NEON_q8(float* xout, QuantizedTensor* x, QuantizedTensor* w, int n, 
             int32x4_t sum = vdupq_n_s32(0);    
             //vector loop inside one group, 16 int8 values at a time
             for(int k = 0; k < GS; k += 16) {
-                int8x16_t vW = vld1q_s8(w->q + row_offset + j + k); // Load 4 floats from W
-                int8x16_t vX = vld1q_s8(x->q + j + k); // Load 4 floats from x
+                int8x16_t vW = vld1q_s8(w->q + row_offset + j + k); // Load 16 ints from W
+                int8x16_t vX = vld1q_s8(x->q + j + k); // Load 16 int from x
 
                 int16x8_t prod_low = vmull_s8(vget_low_s8(vW), vget_low_s8(vX));
                 int16x8_t prod_high = vmull_high_s8(vW, vX);
@@ -564,7 +564,6 @@ float* forward(Transformer* transformer, int token, int pos) {
 }
 
 float* forward_q8(Transformer* transformer, int token, int pos) {
-
     // a few convenience variables
     Config* p = &transformer->config;
     TransformerWeights* w = &transformer->weights;
